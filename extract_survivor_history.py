@@ -1,59 +1,77 @@
+import argparse
+import ast
 import sqlite3
 from pathlib import Path
-import json
 
 
-def ensure_schema(db_path: Path):
-    """创建只包含 solution_history 的精简 DB。"""
-    conn = sqlite3.connect(db_path)
-    with conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS solution_history(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                algo_name TEXT,
-                score REAL,
-                solution TEXT,
-                runningtime REAL
-            );
-        """)
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_algo_time ON solution_history (algo_name, runningtime);")
-    return conn
+def parse_solution_text(sol_text: str):
+    """把 DB 中的 solution TEXT 解析为 routes 列表（兼容 json / literal）。"""
+    if sol_text is None or sol_text == "":
+        return None
+    try:
+        return ast.literal_eval(sol_text)
+    except Exception:
+        try:
+            import json
+            return json.loads(sol_text)
+        except Exception:
+            return None
 
 
-def pick_best_per_algo(conn, survivor_algos):
-    """从原始 DB 里按算法选出“最近的一个最优解”（score 最小，runningtime 次序补充）。"""
-    results = []
+def routes_to_sol_file(routes, score, out_path: Path):
+    """参考 db2sol.py 的输出格式写 .sol 文件。"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with out_path.open("w", encoding="utf-8") as f:
+        for idx, route in enumerate(routes):
+            route_str = " ".join(map(str, route))
+            f.write(f"Route #{idx + 1}: {route_str}\n")
+        f.write(f"Cost {score:.6f}\n")
+
+
+def fetch_topk(conn, algo_name: str, k: int):
+    """
+    读取某个 algo 在 solution_history 中最近的 k 条解：
+    - 按 runningtime DESC（最近）优先
+    """
     cur = conn.cursor()
-    for algo in survivor_algos:
-        row = cur.execute(
-            """
-            SELECT algo_name, score, solution, runningtime
-            FROM solution_history
-            WHERE algo_name = ?
-            ORDER BY score ASC, runningtime DESC
-            LIMIT 1
-            """,
-            (algo,),
-        ).fetchone()
-        if row:
-            results.append(row)
-    return results
+    rows = cur.execute(
+        """
+        SELECT algo_name, score, solution, runningtime
+        FROM solution_history
+        WHERE algo_name = ?
+        ORDER BY runningtime DESC
+        LIMIT ?
+        """,
+        (algo_name, k),
+    ).fetchall()
+    return rows
 
 
 def main():
-    # 假设脚本位于 all_in_one/SISR 下
+    parser = argparse.ArgumentParser(description="Extract survivor solutions to sol files.")
+    parser.add_argument("--topk", type=int, default=3, help="每个算法保留最近的 k 个解（按 runningtime DESC）")
+    parser.add_argument(
+        "--algos",
+        nargs="+",
+        # AILS2 在 DB 中保存的 algo_name 形如：ails2_etaMaxX.XXX_stoppingTimeYYYYY.YY
+        default=[
+            "ails2_etaMax1.000_stoppingTime86400.00",        # 1 天
+            "ails2_etaMax1.000_stoppingTime432000.00",       # 5 天
+            "ails2_etaMax1.000_stoppingTime864000.00",       # 10 天
+            "ails2_etaMax1.000_stoppingTime1728000.00",      # 20 天
+            "ails2_eoh_omega2"
+            "ails2_etaMax0.010_stoppingTime432000.00",
+        ],
+        help="要提取的算法名称列表（solution_history.algo_name），默认已对齐 AILSII 的命名规则",
+    )
+    args = parser.parse_args()
+
+    # 路径
     sisr_path = Path(__file__).resolve().parent
     root_path = sisr_path.parent
     log_root = root_path / "SISR" / "log_buffer"
-    out_root = root_path / "SISR" / "log_buffer_survivor"
+    out_root = root_path / "SISR" / "ails2_ext_sols"
     out_root.mkdir(parents=True, exist_ok=True)
-
-    survivor_algos = [
-        "AILS2_1day",
-        "AILS2_5day",
-        "AILS2_10day",
-        "AILS2_20day",
-    ]
 
     for inst_dir in sorted(log_root.iterdir()):
         if not inst_dir.is_dir():
@@ -63,38 +81,28 @@ def main():
             continue
 
         try:
-            conn_in = sqlite3.connect(db_path)
-            rows = pick_best_per_algo(conn_in, survivor_algos)
+            conn = sqlite3.connect(db_path)
+            any_saved = False
+            for algo in args.algos:
+                rows = fetch_topk(conn, algo, args.topk)
+                if not rows:
+                    continue
+                for rank, (algo_name, score, sol_text, runningtime) in enumerate(rows, start=1):
+                    routes = parse_solution_text(sol_text)
+                    if routes is None:
+                        continue
+                    out_path = out_root / inst_dir.name / algo_name / f"{rank}.sol"
+                    routes_to_sol_file(routes, score, out_path)
+                    any_saved = True
+            if any_saved:
+                print(f"[OK] {inst_dir.name} -> {out_root/inst_dir.name}")
+            else:
+                print(f"[Skip] {inst_dir.name}: no valid solutions")
         except Exception as e:
-            print(f"[Skip] {inst_dir.name}: read error {e}")
-            continue
+            print(f"[Fail] {inst_dir.name}: {e}")
         finally:
             try:
-                conn_in.close()
-            except Exception:
-                pass
-
-        if not rows:
-            print(f"[Skip] {inst_dir.name}: no survivor entries")
-            continue
-
-        out_inst_dir = out_root / inst_dir.name
-        out_inst_dir.mkdir(parents=True, exist_ok=True)
-        out_db = out_inst_dir / "shared.db"
-
-        try:
-            conn_out = ensure_schema(out_db)
-            with conn_out:
-                conn_out.executemany(
-                    "INSERT INTO solution_history (algo_name, score, solution, runningtime) VALUES (?, ?, ?, ?)",
-                    rows,
-                )
-            print(f"[OK] {inst_dir.name}: saved {len(rows)} survivor solutions -> {out_db}")
-        except Exception as e:
-            print(f"[Fail] {inst_dir.name}: write error {e}")
-        finally:
-            try:
-                conn_out.close()
+                conn.close()
             except Exception:
                 pass
 
